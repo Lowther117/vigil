@@ -42,12 +42,21 @@ if [ -z "$PY" ]; then
 fi
 [ -n "$PY" ] || { echo "No Python with Tk 8.6+ available."; read -r -p "Press Enter." < /dev/tty; exit 1; }
 
-# A small venv for imageio-ffmpeg, which carries the ffmpeg that reads the footage.
+# A small venv for imageio-ffmpeg (the ffmpeg that reads the footage) and, for
+# People only, onnxruntime + numpy and the detector file (20 MB, fetched once).
 VENV="$PWD/.venv-mac"
 if [ ! -x "$VENV/bin/python" ]; then
     echo "First run - creating .venv-mac and installing ffmpeg (imageio-ffmpeg)..."
     "$PY" -m venv "$VENV" || exit 1
     "$VENV/bin/python" -m pip install --upgrade pip --only-binary :all: >/dev/null 2>&1
     "$VENV/bin/python" -m pip install --only-binary :all: "imageio-ffmpeg>=0.8,<1" || echo "(imageio-ffmpeg did not install - Vigil will look for an ffmpeg already on this Mac)"
+    "$VENV/bin/python" -m pip install --only-binary :all: "numpy>=1.26,<3" "onnxruntime>=1.17,<2" || echo "(onnxruntime did not install - People only will be off; everything else works)"
+fi
+if [ ! -s "$PWD/models/yolox_tiny.onnx" ] && "$VENV/bin/python" -c "import onnxruntime" >/dev/null 2>&1; then
+    echo "Fetching the people detector (20 MB, once)..."
+    mkdir -p "$PWD/models"
+    curl -fL --retry 2 -o "$PWD/models/yolox_tiny.onnx.part" "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx" \
+        && mv "$PWD/models/yolox_tiny.onnx.part" "$PWD/models/yolox_tiny.onnx" \
+        || { rm -f "$PWD/models/yolox_tiny.onnx.part"; echo "(could not fetch it - the app offers again when People only is ticked)"; }
 fi
 exec "$VENV/bin/python" "$PWD/vigil_app.py" "$@"

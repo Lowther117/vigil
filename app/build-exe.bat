@@ -32,19 +32,35 @@ if not exist "%VENV%\Scripts\python.exe" (
 set "VPY=%VENV%\Scripts\python.exe"
 "%VPY%" -m pip install --upgrade pip --only-binary :all: >> "%LOG%" 2>&1
 
-echo [3/5] Installing PyInstaller and ffmpeg (imageio-ffmpeg)...
+echo [3/5] Installing PyInstaller, ffmpeg (imageio-ffmpeg) and the people detector...
 rem Every package gets a floor (oldest tested) and a ceiling at the next major
 rem version, so a new major is opted into after a test build rather than found
 rem by a routine rebuild.
 "%VPY%" -m pip install --only-binary :all: "pyinstaller>=6.11,<7" >> "%LOG%" 2>&1 || goto :fail
 "%VPY%" -m pip install --only-binary :all: "imageio-ffmpeg>=0.8,<1" >> "%LOG%" 2>&1 || goto :fail
+rem People only: onnxruntime + numpy run the detector, a 20 MB file fetched once
+rem into app\models and baked into the exe. All optional - without them the
+rem People only box says why it is off and everything else works.
+set "PEOPLE="
+"%VPY%" -m pip install --only-binary :all: "numpy>=1.26,<3" "onnxruntime>=1.17,<2" >> "%LOG%" 2>&1 || goto :nopeople
+set "PEOPLE=--collect-all onnxruntime"
+"%VPY%" vigil_people.py --fetch >> "%LOG%" 2>&1
+if exist "models\yolox_tiny.onnx" (
+    set "PEOPLE=--collect-all onnxruntime --add-data models\yolox_tiny.onnx;models"
+) else (
+    echo       ^(the people detector did not download - the app will offer to fetch it itself^)
+)
+goto :build
+:nopeople
+echo       (onnxruntime did not install - People only will be off; everything else works)
+:build
 
 echo [4/5] Building app\dist\%APP%.exe...
 if exist "dist\%APP%.exe" del /q "dist\%APP%.exe"
 "%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed --name "%APP%" ^
-  --hidden-import vigil --hidden-import vigil_gui --hidden-import theme ^
+  --hidden-import vigil --hidden-import vigil_gui --hidden-import vigil_people --hidden-import theme ^
   --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import tkinter.font ^
-  --collect-all imageio_ffmpeg ^
+  --collect-all imageio_ffmpeg %PEOPLE% ^
   vigil_app.py >> "%LOG%" 2>&1 || goto :fail
 
 echo [5/5] Self-test...

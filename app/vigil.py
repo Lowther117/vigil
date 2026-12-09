@@ -42,7 +42,7 @@ import threading
 import time
 
 APP_NAME = "Vigil"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SETTINGS_FILE = "vigil.json"
 LOG_FILE = "vigil.log"
 
@@ -67,6 +67,16 @@ BUSY_SHARE = 0.30                # a patch active in more than this share of the
 BUSY_MAX = 0.25                  # if more of the picture than this is "busy", it is a busy scene: mask nothing
 RAW_FPS_CHOICES = (5, 8, 10, 12, 15, 20, 25, 30)
 PREROLL = 30.0                   # seconds decoded before a clip so the cut lands where it should
+# Scanning only needs a rough picture, so the decoder skips its smoothing pass
+# (measured: 1.2x faster on real 1080p H.264, more on simple pictures, same events found).
+FAST_DECODE = ["-skip_loop_filter", "all"]
+# The graphics chip's decoder, tried per kind of footage and kept only where it
+# proves faster on this computer (see pick_decoder).
+HWACCEL = {"darwin": "videotoolbox", "win32": "d3d11va"}.get(sys.platform, "")
+HW_MIN_BYTES = 40 << 20          # not worth the trial run on small files
+HW_TRIAL_SECONDS = 20            # footage decoded each way in the trial
+HW_MUST_BEAT = 0.85              # hardware is used only if it takes under this share of software's time
+_hw_choice = {}                  # (codec, width, height) -> (extra ffmpeg args, note)
 COPYABLE = ("h264", "hevc")      # codecs worth copying into an MP4 untouched; the rest are re-encoded
 
 
@@ -148,6 +158,7 @@ DEFAULTS = {
     "ignore_busy": True,       # ignore the clock and anything that never stops moving
     "copy": False,             # True = no re-encode (fast, starts on a keyframe)
     "join": False,             # also one video of all the motion per recording
+    "people_only": False,      # look at each event with the detector and hide the ones with no person in them
 }
 
 
@@ -211,6 +222,7 @@ def options(s):
         "ignore_busy": bool(s.get("ignore_busy", True)),
         "copy": bool(s.get("copy")),
         "join": bool(s.get("join")),
+        "people_only": bool(s.get("people_only")),
     }
 
 
@@ -435,6 +447,58 @@ def probe(path, ffmpeg=None):
     return info
 
 
+def _trial(ffmpeg, info, raw_fps, extra):
+    """Decode the first HW_TRIAL_SECONDS the way a scan would. Returns (seconds taken, bytes out)."""
+    vf = f"fps={SAMPLE_FPS},scale={GRID_W}:{GRID_H}:flags=area,format=gray"
+    head = [ffmpeg, "-hide_banner", "-loglevel", "fatal"] + FAST_DECODE + extra
+    tail = ["-t", str(HW_TRIAL_SECONDS), "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-f", "rawvideo", "-"]
+    t0 = time.time()
+    try:
+        if info.raw:
+            proc = _popen(head + _input_args(info, raw_fps) + tail, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, bufsize=0)
+            _Feeder(proc, info.path, 0)
+        else:
+            proc = _popen(head + ["-nostdin", "-i", info.path] + tail, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        got = 0
+        while True:
+            b = proc.stdout.read(1 << 16)
+            if not b:
+                break
+            got += len(b)
+            if time.time() - t0 > 60:
+                break
+        proc.stdout.close()
+        _kill(proc)
+        proc.wait()
+        return time.time() - t0, got
+    except OSError:
+        return 1e9, 0
+
+
+def pick_decoder(info, raw_fps, ffmpeg):
+    """Extra ffmpeg input args for scanning this kind of footage: hardware
+    decoding where this computer has it AND a trial on the footage itself
+    shows it faster with the same pictures coming out; otherwise none.
+    Returns (args, note for the log)."""
+    key = (info.codec, info.width, info.height)
+    if key in _hw_choice:
+        return _hw_choice[key]
+    choice = ([], "")
+    if HWACCEL and info.size >= HW_MIN_BYTES:
+        soft, n_soft = _trial(ffmpeg, info, raw_fps, [])
+        hard, n_hard = _trial(ffmpeg, info, raw_fps, ["-hwaccel", HWACCEL])
+        if n_soft and n_hard == n_soft and hard < soft * HW_MUST_BEAT:
+            choice = (["-hwaccel", HWACCEL], f"hardware decoding ({HWACCEL}) {soft / max(hard, 0.01):.1f}x faster in a trial")
+        else:
+            choice = ([], f"hardware decoding ({HWACCEL}) not used: trial took {hard:.1f} s against {soft:.1f} s"
+                      + ("" if n_hard == n_soft else ", and gave different output"))
+        log_line(f"{os.path.basename(info.path)} ({info.codec} {info.width}x{info.height}): {choice[1]}")
+    _hw_choice[key] = choice
+    return choice
+
+
 def _input_args(info, raw_fps):
     """ffmpeg's input half for a raw recording fed through stdin."""
     return ["-f", info.fmt, "-framerate", str(raw_fps), "-i", "pipe:0"]
@@ -455,6 +519,8 @@ class Scan:
         self.duration = info.duration
         self.error = ""
         self.events = []
+        self.seen = {}              # (start, end) of an event -> what the detector saw in it
+        self.decoder = ""           # a note on hardware decoding, when it was tried
 
 
 class Event:
@@ -465,7 +531,14 @@ class Event:
         self.peak = peak                        # the moment most of the picture was moving
         self.cells = cells                      # patches moving at the peak
         self.bbox = bbox                        # where, as fractions of the picture (x0, y0, x1, y1); None = all of it
+        self.boxes = [bbox] if bbox else []     # one box for each separate thing moving at the peak
+        self.area = bbox                        # everywhere it moved during the event, same form
+        self.seen = None                        # {"person": 0.9, "vehicle": 0.1, ...} once the detector has looked
         self.ticked = True
+
+    @property
+    def key(self):
+        return (self.path, round(self.start, 2), round(self.end, 2))
 
     @property
     def length(self):
@@ -486,8 +559,10 @@ def _active_cells(cur, prev, thr):
     return [i for i, (a, b) in enumerate(zip(cur, prev)) if not -thr <= a - b <= thr]
 
 
-def scan(path, opts, progress=None, cancel=None, ffmpeg=None, info=None):
+def scan(path, opts, progress=None, cancel=None, ffmpeg=None, info=None, partial=None):
     """Look through one recording. progress(fraction or None); cancel() -> True to stop.
+    partial(scan so far, seconds reached) is called every few seconds, so
+    what has been found can be shown while the rest is read.
     Returns a Scan with .events filled (or .error set)."""
     ffmpeg = ffmpeg or find_ffmpeg()
     info = info or probe(path, ffmpeg)
@@ -497,7 +572,8 @@ def scan(path, opts, progress=None, cancel=None, ffmpeg=None, info=None):
         return res
     thr, _ = SENSITIVITY[res.sensitivity]
     vf = f"fps={SAMPLE_FPS},scale={GRID_W}:{GRID_H}:flags=area,format=gray"
-    head = [ffmpeg, "-hide_banner", "-loglevel", "fatal"]
+    hw, res.decoder = pick_decoder(info, res.raw_fps, ffmpeg)
+    head = [ffmpeg, "-hide_banner", "-loglevel", "fatal"] + FAST_DECODE + hw
     tail = ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-f", "rawvideo", "-"]
     errlog = tempfile.TemporaryFile()
     feeder = None
@@ -513,6 +589,7 @@ def scan(path, opts, progress=None, cancel=None, ffmpeg=None, info=None):
     recent = []                     # the last LAG pictures
     n = 0
     last_tick = 0.0
+    last_partial = time.time()
     try:
         out = proc.stdout
         while True:
@@ -544,6 +621,10 @@ def scan(path, opts, progress=None, cancel=None, ffmpeg=None, info=None):
                         progress(min(1.0, n / (info.duration * SAMPLE_FPS)))
                     else:
                         progress(None)
+                if partial and now - last_partial > 3.0:
+                    res.samples = n
+                    partial(res, n / float(SAMPLE_FPS))
+                    last_partial = time.time()
     except Cancelled:
         _kill(proc)
         raise
@@ -558,6 +639,11 @@ def scan(path, opts, progress=None, cancel=None, ffmpeg=None, info=None):
         if feeder is not None:
             feeder.join(timeout=5)
     res.samples = n
+    if n == 0 and hw and not (cancel and cancel()):
+        # the hardware decoder gave nothing for the whole file: forget it and read it the ordinary way
+        _hw_choice[(info.codec, info.width, info.height)] = ([], "hardware decoding gave nothing; switched off")
+        errlog.close()
+        return scan(path, opts, progress, cancel, ffmpeg, info, partial)
     if n == 0:
         errlog.seek(0)
         msg = errlog.read().decode("utf-8", "replace").strip().splitlines()
@@ -593,6 +679,32 @@ def busy_cells(res):
                 if 0 <= x + dx < GRID_W and 0 <= y + dy < GRID_H:
                     grown.add((y + dy) * GRID_W + x + dx)
     return grown
+
+
+def blobs(cells, most=12):
+    """Group moving patches that touch (or nearly touch) into separate things.
+    Returns one box per thing, as fractions of the picture, biggest first."""
+    left = set(cells)
+    out = []
+    while left:
+        stack = [left.pop()]
+        xs, ys = [], []
+        while stack:
+            c = stack.pop()
+            x, y = c % GRID_W, c // GRID_W
+            xs.append(x)
+            ys.append(y)
+            for dy in (-2, -1, 0, 1, 2):
+                for dx in (-2, -1, 0, 1, 2):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < GRID_W and 0 <= ny < GRID_H:
+                        n = ny * GRID_W + nx
+                        if n in left:
+                            left.remove(n)
+                            stack.append(n)
+        out.append((len(xs), (min(xs) / GRID_W, min(ys) / GRID_H, (max(xs) + 1) / GRID_W, (max(ys) + 1) / GRID_H)))
+    out.sort(key=lambda b: -b[0])
+    return [b for _, b in out[:most]]
 
 
 def build_events(res, opts):
@@ -650,8 +762,18 @@ def build_events(res, opts):
             ys = [c // GRID_W for c in peak[2]]
             bbox = (min(xs) / GRID_W, min(ys) / GRID_H, (max(xs) + 1) / GRID_W, (max(ys) + 1) / GRID_H)
         end = max(g[0][0] + 1, g[-1][0] + 2 - LAG)          # the last LAG samples are only the comparison catching up
-        events.append(Event(res, g[0][0] / float(SAMPLE_FPS), end / float(SAMPLE_FPS),
-                            peak[0] / float(SAMPLE_FPS), peak[1], bbox))
+        ev = Event(res, g[0][0] / float(SAMPLE_FPS), end / float(SAMPLE_FPS),
+                   peak[0] / float(SAMPLE_FPS), peak[1], bbox)
+        if peak[2] is not None:
+            ev.boxes = blobs(peak[2])
+        if bbox is not None and all(a[2] is not None for a in g):
+            xs = [c % GRID_W for a in g for c in a[2]]
+            ys = [c // GRID_W for a in g for c in a[2]]
+            ev.area = (min(xs) / GRID_W, min(ys) / GRID_H, (max(xs) + 1) / GRID_W, (max(ys) + 1) / GRID_H)
+        else:
+            ev.area = None
+        ev.seen = res.seen.get(ev.key[1:])
+        events.append(ev)
     res.events = events
     return events
 
@@ -829,15 +951,17 @@ def export_events(events, opts, out_root, progress=None, cancel=None, ffmpeg=Non
     return written, failed
 
 
-def preview_png(ev, width=480, ffmpeg=None, at=None):
-    """A PNG (bytes) of the recording at the event's busiest moment, or b''."""
+def preview_png(ev, width=480, ffmpeg=None, at=None, height=None):
+    """A PNG (bytes) of the recording at the event's busiest moment, fitted
+    inside width x height (height left out = whatever the shape gives), or b''."""
     ffmpeg = ffmpeg or find_ffmpeg()
     if not ffmpeg:
         return b""
     t = ev.peak if at is None else at
     res = ev.scan
     head = [ffmpeg, "-hide_banner", "-loglevel", "fatal"]
-    tail = ["-map", "0:v:0", "-frames:v", "1", "-vf", f"scale={width}:-2", "-f", "image2pipe", "-c:v", "png", "-"]
+    fit = f"scale={width}:{height}:force_original_aspect_ratio=decrease" if height else f"scale={width}:-2"
+    tail = ["-map", "0:v:0", "-frames:v", "1", "-vf", fit, "-f", "image2pipe", "-c:v", "png", "-"]
     try:
         if res.info.raw:
             fps = float(res.raw_fps)
@@ -851,6 +975,54 @@ def preview_png(ev, width=480, ffmpeg=None, at=None):
         chunks = []
         while True:
             b = proc.stdout.read(1 << 16)
+            if not b:
+                break
+            chunks.append(b)
+        proc.stdout.close()
+        _kill(proc)
+        proc.wait()
+        return b"".join(chunks)
+    except OSError:
+        return b""
+
+
+def event_frames(ev, size, count=8, ffmpeg=None):
+    """Up to `count` pictures spread through an event, cropped to where the
+    movement was (never tighter than 40% of the picture) and fitted into a
+    size x size square with grey bars. Returns raw BGR bytes, size*size*3 each."""
+    ffmpeg = ffmpeg or find_ffmpeg()
+    res, info = ev.scan, ev.scan.info
+    length = max(0.5, ev.length)
+    w, h = info.width or 0, info.height or 0
+    crop = ""
+    if ev.area and w and h:
+        x0, y0, x1, y1 = ev.area
+        cw, ch = max(x1 - x0 + 0.10, 0.40), max(y1 - y0 + 0.10, 0.40)
+        cw, ch = min(cw, 1.0), min(ch, 1.0)
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        left = min(max(cx - cw / 2.0, 0.0), 1.0 - cw)
+        top = min(max(cy - ch / 2.0, 0.0), 1.0 - ch)
+        crop = f"crop={max(16, int(cw * w))}:{max(16, int(ch * h))}:{int(left * w)}:{int(top * h)},"
+    rate = min(2.0, count / length)
+    vf = (f"fps={rate:.4f},{crop}scale={size}:{size}:force_original_aspect_ratio=decrease,"
+          f"pad={size}:{size}:0:0:color=0x727272,format=bgr24")
+    head = [ffmpeg, "-hide_banner", "-loglevel", "fatal"]
+    tail = ["-t", f"{length:.3f}", "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
+            "-frames:v", str(count), "-f", "rawvideo", "-"]
+    try:
+        if info.raw:
+            fps = float(res.raw_fps)
+            kf, offset = res.index.keyframe_before(int(ev.start * fps)) if res.index else (0, 0)
+            proc = _popen(head + _input_args(info, res.raw_fps) + ["-ss", f"{max(0.0, ev.start - kf / fps):.3f}"] + tail,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            _Feeder(proc, res.path, offset)
+        else:
+            lead = min(ev.start, PREROLL)
+            proc = _popen(head + ["-nostdin", "-ss", f"{ev.start - lead:.3f}", "-i", res.path, "-ss", f"{lead:.3f}"] + tail,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        chunks = []
+        while True:
+            b = proc.stdout.read(1 << 18)
             if not b:
                 break
             chunks.append(b)
@@ -928,6 +1100,11 @@ def selftest(with_gui=True):
     ev2 = build_events(res, dict(opts, ignore_busy=False))
     check("grouping: with the clock left in, it is all one event", len(ev2) == 1 and ev2[0].length > 900)
 
+    two = blobs([5 * GRID_W + 5, 5 * GRID_W + 6, 6 * GRID_W + 6, 20 * GRID_W + 40, 21 * GRID_W + 41, 21 * GRID_W + 40, 20 * GRID_W + 42])
+    check("boxes: two separate things get a box each, biggest first",
+          len(two) == 2 and two[0] == (40 / GRID_W, 20 / GRID_H, 43 / GRID_W, 22 / GRID_H)
+          and two[1] == (5 / GRID_W, 5 / GRID_H, 7 / GRID_W, 7 / GRID_H), str(two))
+
     idx = RawIndex("h264")
     sps, pps = b"\x00\x00\x00\x01\x67\x42\x00\x1e", b"\x00\x00\x00\x01\x68\xce\x3c\x80"
     idr, p = b"\x00\x00\x00\x01\x65\x88\x80\x40", b"\x00\x00\x01\x41\x9a\x24\x6c"
@@ -980,6 +1157,18 @@ def selftest(with_gui=True):
                 check(f"{label}: preview picture", png[:8] == b"\x89PNG\r\n\x1a\n", f"{len(png)} bytes")
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    try:
+        import vigil_people as people
+        why = people.unavailable()
+        if why:
+            check(f"people detector (skipped - {why})", True)
+        else:
+            seen = people.Detector().look(bytes([114]) * (people.SIZE * people.SIZE * 3))
+            check("people detector loads, and sees nobody in a blank picture",
+                  seen.get("person", 1) < 0.2, str({k: round(v, 3) for k, v in seen.items()}))
+    except Exception as e:
+        check("people detector", False, repr(e))
 
     if with_gui:
         try:

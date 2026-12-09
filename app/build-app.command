@@ -76,7 +76,7 @@ if [ -x "$VENV/bin/python" ] && ! "$VENV/bin/python" -c 'import sys' >/dev/null 
 VPY="$VENV/bin/python"
 "$VPY" -m pip install --upgrade pip --only-binary :all: >/dev/null 2>&1
 
-echo "[3/6] Installing PyInstaller and ffmpeg (imageio-ffmpeg)..."
+echo "[3/6] Installing PyInstaller, ffmpeg (imageio-ffmpeg) and the people detector..."
 # Every package gets a floor (oldest tested) and a ceiling at the next major
 # version, so a new major is opted into after a test build rather than found
 # by a routine rebuild.
@@ -85,13 +85,33 @@ echo "[3/6] Installing PyInstaller and ffmpeg (imageio-ffmpeg)..."
     read -r -p "Press Enter to close." < /dev/tty; exit 1; }
 "$VPY" -m pip install --only-binary :all: "pyinstaller>=6.11,<7" || {
     echo "PROBLEMS FOUND: PyInstaller install failed (see $LOG)"; read -r -p "Press Enter to close." < /dev/tty; exit 1; }
+# People only: onnxruntime + numpy run the detector, a 20 MB file fetched once
+# into app/models and baked into the app. All optional - without them the
+# People only box says why it is off and everything else works.
+PEOPLE=""
+if "$VPY" -m pip install --only-binary :all: "numpy>=1.26,<3" "onnxruntime>=1.17,<2"; then
+    if [ ! -s "models/yolox_tiny.onnx" ]; then
+        echo "      fetching the people detector (20 MB, once)..."
+        mkdir -p models
+        curl -fL --retry 2 -o models/yolox_tiny.onnx.part "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx" \
+            && mv models/yolox_tiny.onnx.part models/yolox_tiny.onnx || rm -f models/yolox_tiny.onnx.part
+    fi
+    PEOPLE="--collect-all onnxruntime"
+    if [ -s "models/yolox_tiny.onnx" ]; then
+        PEOPLE="$PEOPLE --add-data models/yolox_tiny.onnx:models"
+    else
+        echo "      (the people detector did not download - the app will offer to fetch it itself)"
+    fi
+else
+    echo "      (onnxruntime did not install - People only will be off; everything else works)"
+fi
 
 echo "[4/6] Building app/dist/$APP.app..."
 rm -rf "dist/$APP.app" "dist/$APP"
 "$VPY" -m PyInstaller --noconfirm --clean --windowed --name "$APP" \
-    --hidden-import vigil --hidden-import vigil_gui --hidden-import theme \
+    --hidden-import vigil --hidden-import vigil_gui --hidden-import vigil_people --hidden-import theme \
     --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import tkinter.font \
-    --collect-all imageio_ffmpeg \
+    --collect-all imageio_ffmpeg $PEOPLE \
     --osx-bundle-identifier uk.lowther.vigil \
     vigil_app.py || {
     echo "PROBLEMS FOUND: PyInstaller failed (see $LOG)"; read -r -p "Press Enter to close." < /dev/tty; exit 1; }

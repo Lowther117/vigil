@@ -5,8 +5,9 @@
 Goes through hours of CCTV footage, finds the bits where something moves, and
 saves each one as an MP4. Point it at a folder off the recorder and it reads
 every file once, lists each stretch of movement with the time it starts, shows
-you the frame with a box round what moved, and exports the ones you keep.
-Everything happens on your computer; nothing is uploaded.
+you the frame with a box round each thing that moved, and exports the ones
+you keep. It can also look at each event and keep only the ones with a person
+in them. Everything happens on your computer; nothing is uploaded.
 
 It reads the `.264` / `.265` files that cheap recorders write (EseeCloud-type
 ones included, and bare H.264 with no timestamps at all) as well as ordinary
@@ -24,17 +25,21 @@ built app.
 | Check everything works | `Vigil.exe selftest` | `Vigil selftest` |
 
 Both build scripts install what they need themselves (a real Python with Tk,
-PyInstaller, ffmpeg through `imageio-ffmpeg`), log to `build-win-log.txt` /
+PyInstaller, ffmpeg through `imageio-ffmpeg`, and for People only
+`onnxruntime`, `numpy` and the 20 MB detector file), log to `build-win-log.txt` /
 `build-mac-log.txt`, and finish by running the app's self-test. Settings
 (`vigil.json`) and the log live beside the exe / next to the .app.
 
 ## Using it
 
 1. **Add files** or **Add folder** (every recording under it is listed).
-2. **Scan.** Each recording is read once. About an hour of 720p footage a
-   minute on an ordinary laptop; higher resolutions take longer.
-3. Click an event to see the moment with the most movement. The box is where
-   it was. Double-click, or **Play this clip**, to watch it.
+2. **Scan.** Each recording is read once. Measured on a four-core machine
+   with no graphics chip helping: an hour of 1080p in about two minutes, an
+   hour of 720p in under one.
+3. Events are listed as they are found; there is no need to wait for the scan
+   to finish. Click one to see the moment with the most movement, with a box
+   on each separate thing that was moving. Double-click, or **Play this
+   clip**, to watch it, during the scan or after.
 4. Untick what you do not want (click the Keep column, or Space) and press
    **Export ticked clips**. Clips land in `Downloads/Vigil/<recording name>/`,
    named with the time they start, e.g. `ch1 00h14m57s.mp4`.
@@ -45,11 +50,12 @@ PyInstaller, ffmpeg through `imageio-ffmpeg`), log to `build-win-log.txt` /
 |---|---|
 | Sensitivity | What counts as movement. Low wants something big; High picks up small or distant things and will also pick up more rain, insects and headlights. Needs another scan. |
 | Raw .264 frame rate | Bare H.264 has no clock in it, so this is how many pictures make a second. If clips play too fast, or an hour of footage shows as 36 minutes, lower it (15 and 12 are common on recorders). Needs another scan. Files that carry their own timing ignore it. |
-| Ignore the on-screen clock... | Parts of the picture that are changing for a third of the recording or more (the burnt-in clock, a flag, a tree in wind) are left out. Untick it if the thing you are after never stops moving. |
+| People only | Each event is looked at by a detector running on this computer, the Seen column says what it found (person, vehicle, animal, or nothing it knows), and events with no person are hidden. Untick it and they come back; nothing is thrown away. Can be switched on after a scan, which then only looks at the events, not the footage again. |
+| Ignore the clock... | Parts of the picture that are changing for a third of the recording or more (the burnt-in clock, a flag, a tree in wind) are left out. Untick it if the thing you are after never stops moving. |
 | Keep N s before / after | Extra footage either side of the movement in each clip. |
 | One event if less than N s apart | Movement that stops and starts again within this long is one clip, not two. |
 | Also one joined video per recording | As well as the clips, one file with all of them end to end. |
-| Do not re-encode | Copies the recorder's video instead of re-compressing it: faster and no quality loss, but a clip can only start on a keyframe, so it may begin a second or two early, and some players dislike what cheap recorders write. Only H.264 and H.265 footage is copied; anything else is re-encoded regardless, and so is any clip whose copy comes out wrong. Leave it off unless exporting is too slow. |
+| No re-encode | Copies the recorder's video instead of re-compressing it: faster and no quality loss, but a clip can only start on a keyframe, so it may begin a second or two early, and some players dislike what cheap recorders write. Only H.264 and H.265 footage is copied; anything else is re-encoded regardless, and so is any clip whose copy comes out wrong. Leave it off unless exporting is too slow. |
 
 File > Default save folder changes where clips go (a `Vigil` folder is made
 inside whichever folder you pick); Reset to Downloads puts it back. Ctrl+D
@@ -74,6 +80,40 @@ more than the sensitivity allows is active. Then:
 What is left is grouped into events. Changing the grouping settings re-groups
 at once from what the scan already found; only Sensitivity and the frame rate
 need the footage read again.
+
+## People only
+
+The detector is YOLOX-Tiny (Megvii, Apache-2.0 licence), a 20 MB file run
+through onnxruntime on the processor. It is not in this repository: the
+launchers and build scripts fetch it once from the YOLOX project's GitHub
+releases into `app/models`, the built app carries it inside, and the app
+offers to fetch it if it is missing (the download is checked against a known
+SHA-256).
+
+For each event up to eight pictures are taken, each cropped to the part of
+the frame where the movement was, so a small figure in a wide view fills more
+of what the detector sees and a parked car elsewhere in shot does not count.
+An event is kept if any one picture scores a person at 0.5 or more.
+
+It was right on every sample clip tried (street and shop cameras with people,
+a road with only cars, a car park seen from above), but it is a small model:
+expect it to miss people who are tiny, mostly hidden, or lit only by infrared
+at a distance, and now and then to see one in a coat on a washing line. If a
+missed person would matter, leave People only off and use it to sort rather
+than to throw away.
+
+## Speed
+
+- The decoder skips its smoothing pass while scanning, since the picture is
+  shrunk to 64 x 36 anyway. Measured 1.2x faster on real 1080p H.264 and 2.4x
+  on simple pictures, with the same events found.
+- Hardware decoding (VideoToolbox on a Mac, D3D11 on Windows) is tried, not
+  assumed. For each kind of footage over 40 MB, the first 20 seconds are
+  decoded both ways; the graphics chip is used only if it gives the same
+  pictures in under 85% of the time. Either way `vigil.log` says what was
+  measured. If a hardware scan ever produces nothing, the file is read again
+  the ordinary way.
+- Exporting is not accelerated: clips are short.
 
 ## What it opens
 
@@ -125,7 +165,8 @@ python vigil.py selftest
 
 ## What it does not do
 
-- It does not know a person from a cat from a car. It finds movement.
+- Without People only it does not know a person from a cat from a car; it
+  finds movement. With it, see the limits under People only above.
 - It does not read the recorder's hard disk format. Copy or back up the
   recordings to files first (USB backup on the recorder, or its PC software).
 - It was built and tested against footage made to behave like a recorder's
@@ -139,6 +180,7 @@ python vigil.py selftest
 |---|---|
 | `vigil.py` | The engine: reading, detection, grouping, export, self-test, command line |
 | `vigil_gui.py` | The window |
+| `vigil_people.py` | The optional person / vehicle / animal detector |
 | `vigil_app.py` | Entry point for the built app (crash log, self-test mode) |
 | `theme.py` | The shared theme module, identical in every one of these apps |
 | `ensure_python.ps1` | Finds or installs a real Python on Windows |

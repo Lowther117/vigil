@@ -14,8 +14,9 @@ from tkinter import filedialog, messagebox, ttk
 
 import theme
 import vigil as core
+import vigil_people as people
 
-PREVIEW_W, PREVIEW_H = 440, 250
+PREVIEW_W, PREVIEW_H = 440, 248
 TICK, NOTICK = "Yes", "-"
 SENS_LABELS = {"low": "Low (big movement only)", "medium": "Medium", "high": "High (small or distant movement)"}
 
@@ -25,6 +26,10 @@ HELP = """1. Add recordings (files, or a whole folder from the recorder's disk o
 4. Untick what you do not want, then Export ticked clips. They are saved as MP4.
 
 Any video ffmpeg can decode will do: recorder .264 / .265 files, MP4, AVI, MKV, MOV, TS, WMV, WebM and the rest. Nothing needs converting first.
+
+You do not have to wait for the scan: events are listed as they are found, and you can look at them and play them while it carries on.
+
+People only looks at each event with a detector that runs on this computer and hides the ones with no person in them (a passing car, a cat, a branch). The Seen column says what it found. It is right most of the time, not all of it: untick it to see everything.
 
 Sensitivity is what counts as movement; changing it needs another scan. The seconds before and after, and how close two bits of movement must be to count as one event, apply straight away.
 
@@ -46,20 +51,26 @@ class App:
         self.scans = {}                 # path -> core.Scan
         self.events = []                # what the events list shows, in order
         self.busy = False
+        self._scanning = False
         self.stop = threading.Event()
+        self._live = None               # (path, scan so far, events) for the recording being read
+        self.var_people_on = False
         self._preview_gen = 0
         self._preview_img = None
         self._preview_ev = None
         self._regroup_job = None
         self._closing = False
+        self._playing = False
+        self._det = None                # the people detector, loaded the first time it is wanted
+        self._hidden = 0                # events hidden by People only
         self.palette = theme.apply(root, theme.from_settings(self.s))
         root.report_callback_exception = self._tk_error
         root.title(core.APP_NAME)
         try:
-            root.geometry(self.s.get("window") or "1180x780")
+            root.geometry(self.s.get("window") or "1200x800")
         except tk.TclError:
             pass
-        root.minsize(980, 640)
+        root.minsize(1060, 700)
         self.ui = theme.ui_family(root)
         self._vars()
         self._build_menu()
@@ -126,6 +137,7 @@ class App:
         self.var_gap = tk.StringVar(value=str(core.options(s)["gap"]))
         self.var_copy = tk.BooleanVar(value=bool(s.get("copy")))
         self.var_join = tk.BooleanVar(value=bool(s.get("join")))
+        self.var_people = tk.BooleanVar(value=bool(s.get("people_only")) and not people.unavailable())
         self.var_preview = tk.StringVar(value="")
 
     def _read_options(self):
@@ -138,6 +150,7 @@ class App:
         s["ignore_busy"] = bool(self.var_busy.get())
         s["before"], s["after"], s["gap"] = self.var_before.get(), self.var_after.get(), self.var_gap.get()
         s["copy"], s["join"] = bool(self.var_copy.get()), bool(self.var_join.get())
+        s["people_only"] = bool(self.var_people.get())
         o = core.options(s)
         for k in ("raw_fps", "before", "after", "gap"):
             s[k] = o[k]
@@ -192,7 +205,7 @@ class App:
         rf = ttk.Frame(root)
         rf.grid(row=1, column=0, sticky="ew", **pad)
         rf.columnconfigure(0, weight=1)
-        self.tree_rec = ttk.Treeview(rf, columns=("size", "length", "result"), height=5, selectmode="extended")
+        self.tree_rec = ttk.Treeview(rf, columns=("size", "length", "result"), height=4, selectmode="extended")
         self.tree_rec.heading("#0", text="File", anchor="w")
         self.tree_rec.column("#0", width=480, anchor="w")
         for col, text, w in (("size", "Size", 90), ("length", "Length", 90), ("result", "Result", 380)):
@@ -207,14 +220,14 @@ class App:
         of = ttk.Frame(root)
         of.grid(row=2, column=0, sticky="ew", pady=(10, 0), **pad)
         ttk.Label(of, text="Sensitivity").pack(side="left")
-        self.cmb_sens = ttk.Combobox(of, textvariable=self.var_sens, state="readonly", width=30,
+        self.cmb_sens = ttk.Combobox(of, textvariable=self.var_sens, state="readonly", width=28,
                                      values=[SENS_LABELS[k] for k in ("low", "medium", "high")])
         self.cmb_sens.pack(side="left", padx=(6, 16))
         ttk.Label(of, text="Raw .264 frame rate").pack(side="left")
         self.cmb_fps = ttk.Combobox(of, textvariable=self.var_fps, state="readonly", width=4,
                                     values=[str(v) for v in core.RAW_FPS_CHOICES])
         self.cmb_fps.pack(side="left", padx=(6, 16))
-        self.chk_busy = ttk.Checkbutton(of, text="Ignore the on-screen clock and anything that never stops moving",
+        self.chk_busy = ttk.Checkbutton(of, text="Ignore the clock and anything always moving",
                                         variable=self.var_busy, command=self._regroup_soon)
         self.chk_busy.pack(side="left")
         for cmb in (self.cmb_sens, self.cmb_fps):
@@ -244,11 +257,16 @@ class App:
         self.btn_none.pack(side="right")
         self.btn_all = ttk.Button(eh, text="Tick all", command=lambda: self.tick_all(True))
         self.btn_all.pack(side="right", padx=(0, 6))
-        self.tree_ev = ttk.Treeview(mid, columns=("tick", "rec", "start", "length", "share"), show="headings",
+        self.btn_play = ttk.Button(eh, text="Play this clip", command=self.play_selected)
+        self.btn_play.pack(side="right", padx=(0, 6))
+        self.chk_people = ttk.Checkbutton(eh, text="People only",
+                                          variable=self.var_people, command=self._people_toggled)
+        self.chk_people.pack(side="right", padx=(0, 16))
+        self.tree_ev = ttk.Treeview(mid, columns=("tick", "rec", "start", "length", "share", "seen"), show="headings",
                                     selectmode="browse")
-        for col, text, w, anchor in (("tick", "Keep", 50, "center"), ("rec", "Recording", 300, "w"),
-                                     ("start", "Starts at", 90, "w"), ("length", "Lasts", 80, "w"),
-                                     ("share", "Picture moving", 110, "w")):
+        for col, text, w, anchor in (("tick", "Keep", 50, "center"), ("rec", "Recording", 260, "w"),
+                                     ("start", "Starts at", 90, "w"), ("length", "Lasts", 70, "w"),
+                                     ("share", "Picture moving", 110, "w"), ("seen", "Seen", 130, "w")):
             self.tree_ev.heading(col, text=text, anchor=anchor)
             self.tree_ev.column(col, width=w, anchor=anchor, stretch=(col == "rec"))
         sb2 = ttk.Scrollbar(mid, orient="vertical", command=self.tree_ev.yview)
@@ -265,9 +283,8 @@ class App:
         pv.grid(row=1, column=2, sticky="n", padx=(12, 0))
         self.canvas = tk.Canvas(pv, width=PREVIEW_W, height=PREVIEW_H, highlightthickness=1, bd=0)
         self.canvas.pack()
-        ttk.Label(pv, textvariable=self.var_preview, anchor="w", wraplength=PREVIEW_W).pack(fill="x", pady=(6, 6))
-        self.btn_play = ttk.Button(pv, text="Play this clip", command=self.play_selected)
-        self.btn_play.pack(anchor="w")
+        ttk.Label(pv, textvariable=self.var_preview, anchor="w", justify="left",
+                  wraplength=PREVIEW_W).pack(fill="x", pady=(6, 0))
 
         # 4 - how clips are cut, and Export
         cf = ttk.Frame(root)
@@ -293,7 +310,7 @@ class App:
         self.btn_open.pack(side="left", padx=(6, 16))
         self.chk_join = ttk.Checkbutton(xf, text="Also one joined video per recording", variable=self.var_join)
         self.chk_join.pack(side="left", padx=(0, 16))
-        self.chk_copy = ttk.Checkbutton(xf, text="Do not re-encode H.264 / H.265 (faster; a clip may start a second or two early)",
+        self.chk_copy = ttk.Checkbutton(xf, text="No re-encode (faster, may start a second or two early)",
                                         variable=self.var_copy)
         self.chk_copy.pack(side="left")
 
@@ -416,7 +433,9 @@ class App:
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
         ticked = any(e.ticked for e in self.events)
         self.btn_export.configure(state="normal" if (not self.busy and ticked) else "disabled")
-        self.btn_play.configure(state="normal" if (not self.busy and self._selected_event()) else "disabled")
+        can_play = self._selected_event() is not None and not self._playing and (not self.busy or self._scanning)
+        self.btn_play.configure(state="normal" if can_play else "disabled")
+        self.chk_people.configure(state="disabled" if (self.busy and not self._scanning) else "normal")
         for b in (self.btn_all, self.btn_none):
             b.configure(state="normal" if self.events else "disabled")
 
@@ -431,6 +450,12 @@ class App:
             self.stop.set()
             self.status("Stopping...")
 
+    def _detector(self):
+        """The people detector, or None with the reason shown. Worker threads may call this."""
+        if self._det is None:
+            self._det = people.Detector()
+        return self._det
+
     def start_scan(self):
         if self.busy or not self.recs:
             return
@@ -438,14 +463,28 @@ class App:
         self.save_settings()
         todo = list(self.recs)
         self.stop.clear()
+        self._scanning = True
         self._set_busy(True)
         self.bar.configure(value=0)
         for p in todo:
             self.scans.pop(p, None)
         self._show_events()
+        join = max(opts["gap"], opts["before"] + opts["after"])
+
+        def look(events):
+            """Have the detector look at events, if People only is on."""
+            if not self.var_people_on:
+                return
+            try:
+                people.classify(events, self._detector(), self.ffmpeg, cancel=self.stop.is_set)
+            except core.Cancelled:
+                raise
+            except Exception as e:
+                core.log_line("people detection failed: " + repr(e))
+                self.var_people_on = False
+                self.post(lambda e=e: self._people_failed(str(e)))
 
         def work():
-            done = 0
             try:
                 for k, path in enumerate(todo):
                     name = os.path.basename(path)
@@ -456,9 +495,17 @@ class App:
                         pct = f"{int((frac or 0) * 100)}%" if frac is not None else "working"
                         self.post(lambda: (self.bar.configure(value=int(whole * 1000)),
                                            self.status(f"Scanning {name} ({k + 1} of {len(todo)}) - {pct}")))
+
+                    def partial(res, pos, path=path):
+                        # what is certain so far: events that ended long enough ago not to grow
+                        done = [e for e in core.build_events(res, opts) if e.end + join < pos]
+                        look(done)
+                        self.post(lambda: self._partial(path, res, done))
                     info = self.infos.get(path) or core.probe(path, self.ffmpeg)
-                    res = core.scan(path, opts, progress=prog, cancel=self.stop.is_set, ffmpeg=self.ffmpeg, info=info)
-                    done += 1
+                    res = core.scan(path, opts, progress=prog, cancel=self.stop.is_set, ffmpeg=self.ffmpeg,
+                                    info=info, partial=partial)
+                    if not res.error:
+                        look(res.events)
                     self.post(lambda path=path, res=res: self._scanned(path, res))
                 self.post(lambda: self._scan_finished(False))
             except core.Cancelled:
@@ -466,7 +513,23 @@ class App:
             except Exception as e:
                 core.log_line("scan failed: " + repr(e))
                 self.post(lambda e=e: (self._scan_finished(True), self.status("Scan failed: " + str(e))))
+        self.var_people_on = bool(self.var_people.get())
         threading.Thread(target=work, daemon=True).start()
+
+    def _partial(self, path, res, events):
+        """Events found so far in the recording still being read."""
+        if path not in self.infos or not self._scanning or path in self.scans:
+            return
+        old = self._live[2] if self._live and self._live[0] == path else []
+        self._live = (path, res, events)
+        if [e.key for e in old] != [e.key for e in events]:     # leave the list alone unless something new turned up
+            self._show_events()
+
+    def _people_failed(self, why):
+        self.var_people.set(False)
+        self.s["people_only"] = False
+        self.status("People only is off: " + why)
+        self._show_events()
 
     def _rec_result(self, path, text):
         if self.tree_rec.exists(path):
@@ -480,14 +543,17 @@ class App:
             return
         self.scans[path] = res
         self.infos[path] = res.info
+        self._live = None
         if self.tree_rec.exists(path):
             n = len(res.events)
             text = res.error or (f"{n} event{'s' if n != 1 else ''}" if n else "no movement")
             self.tree_rec.item(path, values=(core.human_size(res.info.size),
                                              core.clock(res.duration) if res.duration and not res.error else "", text))
-        self._show_events(keep_ticks=True)
+        self._show_events()
 
     def _scan_finished(self, stopped):
+        self._scanning = False
+        self._live = None
         self._set_busy(False)
         self.bar.configure(value=0 if stopped else 1000)
         for p in self.recs:
@@ -496,11 +562,14 @@ class App:
         n = len(self.events)
         secs = sum(e.length for e in self.events)
         total = sum(s.duration or 0 for s in self.scans.values() if not s.error)
+        hid = f" {self._hidden} with no person in them are hidden." if self._hidden else ""
         if stopped:
-            self.status(f"Stopped. {n} event(s) found so far.")
+            self.status(f"Stopped. {n} event(s) found so far.{hid}")
         elif n:
-            self.status(f"{n} event(s): {core.clock(secs)} of movement in {core.clock(total)} of footage. "
+            self.status(f"{n} event(s): {core.clock(secs)} of movement in {core.clock(total)} of footage.{hid} "
                         "Click one to see it, double-click to play it.")
+        elif self._hidden:
+            self.status(f"Movement found, but no people:{hid} Untick People only to see them.")
         else:
             self.status(f"No movement found in {core.clock(total)} of footage. Try a higher sensitivity.")
 
@@ -526,31 +595,138 @@ class App:
                 core.build_events(res, opts)
                 n = len(res.events)
                 self._rec_result(path, f"{n} event{'s' if n != 1 else ''}" if n else "no movement")
+        todo = [e for res in self.scans.values() if not res.error for e in res.events if e.seen is None]
+        if self.var_people.get() and todo and not people.unavailable():
+            self._classify(todo)
+            return
         self._show_events()
         self.status(f"{len(self.events)} event(s) with those settings.")
 
-    def _show_events(self, keep_ticks=False):
+    def _show_events(self):
+        """Rebuild the list from what has been scanned, keeping ticks, the
+        selection and the preview where the same events are still there."""
+        unticked = {e.key[:2] for e in self.events if not e.ticked}
+        sel = self._selected_event()
+        sel_key = sel.key[:2] if sel is not None else None
+        only_people = bool(self.var_people.get())
+        top = self.tree_ev.yview()[0] if self.events else 0.0
         self.tree_ev.delete(*self.tree_ev.get_children())
         self.events = []
+        self._hidden = 0
+        live = self._live
+        reselect = None
         for path in self.recs:
             res = self.scans.get(path)
-            if res is None or res.error:
+            if res is not None and not res.error:
+                found = res.events
+            elif live and live[0] == path:
+                found = live[2]
+            else:
                 continue
-            for ev in res.events:
+            for ev in found:
+                if only_people and not people.has_person(ev):
+                    self._hidden += 1
+                    continue
+                ev.ticked = ev.key[:2] not in unticked
                 iid = str(len(self.events))
                 self.events.append(ev)
                 self.tree_ev.insert("", "end", iid=iid, values=self._event_row(ev))
-        self.lbl_events.configure(text=f"Movement found ({len(self.events)})" if self.events else "Movement found")
-        self._preview_ev = None
-        self._preview_img = None
-        self.var_preview.set("")
-        self._draw_preview()
+                if ev.key[:2] == sel_key:
+                    reselect = iid
+        text = f"Movement found ({len(self.events)})" if self.events else "Movement found"
+        if self._hidden:
+            text += f", {self._hidden} with no person hidden"
+        self.lbl_events.configure(text=text)
+        if top:
+            self.tree_ev.yview_moveto(top)
+        if reselect is not None:
+            self._preview_ev = self.events[int(reselect)]       # same event: leave the picture alone
+            self.tree_ev.selection_set(reselect)
+        else:
+            self._preview_ev = None
+            self._preview_img = None
+            self.var_preview.set("")
+            self._draw_preview()
         self._refresh_buttons()
+
+    def _people_toggled(self):
+        """People only ticked or unticked."""
+        if not self.var_people.get():
+            self.s["people_only"] = False
+            self.var_people_on = False
+            self.save_settings()
+            self._show_events()
+            if not self.busy:
+                self.status(f"{len(self.events)} event(s), people or not.")
+            return
+        why = people.packages_missing()
+        if why:
+            self.var_people.set(False)
+            messagebox.showinfo(core.APP_NAME, "People only cannot run here: " + why + ".\n\n"
+                                "The built app carries what it needs. From source, run.command / run.bat install it "
+                                "the first time; delete the .venv folder in app and run it again.", parent=self.root)
+            return
+        if not people.model_path():
+            if self.busy or not messagebox.askyesno(
+                    core.APP_NAME, "People only needs its detector, a 20 MB file, downloaded once from GitHub "
+                    "(YOLOX-Tiny). Everything after that happens on this computer.\n\nDownload it now?",
+                    parent=self.root):
+                self.var_people.set(False)
+                return
+            self._fetch_model()
+            return
+        self.s["people_only"] = True
+        self.var_people_on = True
+        self.save_settings()
+        todo = [e for res in self.scans.values() if not res.error for e in res.events if e.seen is None]
+        if not todo or self.busy:
+            self._show_events()
+            if self.busy:
+                self.status("People only applies to what is found from here on; the rest is checked when the scan ends.")
+            return
+        self._classify(todo)
+
+    def _fetch_model(self):
+        self.stop.clear()
+        self._set_busy(True)
+        self.status("Downloading the people detector (20 MB)...")
+
+        def work():
+            try:
+                people.fetch_model(progress=lambda f: self.post(lambda: self.bar.configure(value=int(f * 1000))))
+                self.post(lambda: (self._set_busy(False), self.var_people.set(True), self._people_toggled()))
+            except Exception as e:
+                self.post(lambda e=e: (self._set_busy(False), self.var_people.set(False),
+                                       self.status("People only is off: " + str(e))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _classify(self, todo):
+        """Have the detector look at events already found (People only switched on after a scan)."""
+        self.stop.clear()
+        self._set_busy(True)
+        self.bar.configure(value=0)
+
+        def prog(done, total):
+            self.post(lambda: (self.bar.configure(value=int(1000 * done / max(1, total))),
+                               self.status(f"Looking for people in event {min(done + 1, total)} of {total}")))
+
+        def work():
+            try:
+                people.classify(todo, self._detector(), self.ffmpeg, progress=prog, cancel=self.stop.is_set)
+                self.post(lambda: (self._set_busy(False), self._show_events(), self.status(
+                    f"{len(self.events)} event(s) with a person in them; {self._hidden} without are hidden.")))
+            except core.Cancelled:
+                self.post(lambda: (self._set_busy(False), self._show_events(), self.status("Stopped.")))
+            except Exception as e:
+                core.log_line("people detection failed: " + repr(e))
+                self.post(lambda e=e: (self._set_busy(False), self._people_failed(str(e))))
+        threading.Thread(target=work, daemon=True).start()
 
     def _event_row(self, ev):
         share = "all of it" if ev.bbox is None else (f"{ev.share * 100:.1f}%" if ev.share < 0.1 else f"{ev.share * 100:.0f}%")
         length = f"{ev.length:.0f} s" if ev.length < 120 else core.clock(ev.length)
-        return (TICK if ev.ticked else NOTICK, os.path.basename(ev.path), core.clock(ev.start), length, share)
+        return (TICK if ev.ticked else NOTICK, os.path.basename(ev.path), core.clock(ev.start), length, share,
+                people.label(ev.seen))
 
     def _selected_event(self):
         sel = self.tree_ev.selection()
@@ -597,7 +773,7 @@ class App:
         self.var_preview.set(f"{os.path.basename(ev.path)} at {core.clock(ev.peak)} - loading...")
 
         def work():
-            png = core.preview_png(ev, PREVIEW_W, self.ffmpeg)
+            png = core.preview_png(ev, PREVIEW_W, self.ffmpeg, height=PREVIEW_H)
             self.post(lambda: self._preview_ready(gen, ev, png))
         threading.Thread(target=work, daemon=True).start()
 
@@ -610,7 +786,8 @@ class App:
                 self._preview_img = tk.PhotoImage(data=base64.b64encode(png))
             except tk.TclError:
                 self._preview_img = None
-        where = "the whole picture changed" if ev.bbox is None else "the box is where it moved"
+        where = ("the whole picture changed" if ev.bbox is None else
+                 "the box is where it moved" if len(ev.boxes) < 2 else f"{len(ev.boxes)} things moving, a box on each")
         self.var_preview.set(f"{os.path.basename(ev.path)} at {core.clock(ev.peak)} - {where}"
                              if self._preview_img else "No picture could be read at that point.")
         self._draw_preview()
@@ -624,15 +801,11 @@ class App:
                           text="Click an event to see it")
             return
         w, h = img.width(), img.height()
-        x0, y0 = (PREVIEW_W - w) // 2, max(0, (PREVIEW_H - h) // 2)
-        if h + 2 != int(c.cget("height")) and h > 0:
-            c.configure(height=min(h, 460))
-            y0 = 0
+        x0, y0 = (PREVIEW_W - w) // 2, (PREVIEW_H - h) // 2
         c.create_image(x0, y0, image=img, anchor="nw")
-        if ev.bbox:
-            bx0, by0, bx1, by1 = ev.bbox
-            for off, colour, width in ((0, "#000000", 4), (0, self.palette["warn"], 2)):
-                c.create_rectangle(x0 + bx0 * w - 3, y0 + by0 * h - 3, x0 + bx1 * w + 3, y0 + by1 * h + 3,
+        for bx0, by0, bx1, by1 in ev.boxes:
+            for colour, width in (("#000000", 4), (self.palette["warn"], 2)):
+                c.create_rectangle(x0 + bx0 * w - 2, y0 + by0 * h - 2, x0 + bx1 * w + 2, y0 + by1 * h + 2,
                                    outline=colour, width=width)
 
     # --------------------------------------------------------------- export
@@ -706,9 +879,33 @@ class App:
         self.status(text)
 
     def play_selected(self):
+        """Cut the selected event to a file and open it. Works while a scan is running."""
         ev = self._selected_event()
-        if ev is not None and not self.busy:
+        if ev is None or self._playing or (self.busy and not self._scanning):
+            return
+        if not self._scanning:
             self.start_export(only=ev, then_open=True)
+            return
+        opts = dict(self._read_options(), join=False)
+        out = os.path.join(core.output_dir(self.s), core._safe_folder(ev.path), core.clip_name(ev, opts))
+        self._playing = True
+        self._refresh_buttons()
+
+        def done(err):
+            self._playing = False
+            self._refresh_buttons()
+            if err:
+                self.var_preview.set("That clip could not be written: " + err)
+            else:
+                core.open_path(out)
+
+        def work():
+            try:
+                err = core.export_clip(ev, opts, out, self.ffmpeg)
+            except Exception as e:
+                err = str(e)
+            self.post(lambda: done(err))
+        threading.Thread(target=work, daemon=True).start()
 
     # ----------------------------------------------------------------- misc
     def show_help(self):

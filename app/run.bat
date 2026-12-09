@@ -3,7 +3,8 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 rem run.bat - run Vigil from source on Windows. Double-click it.
 rem First run finds (or installs) Python, makes .venv-win and installs
-rem imageio-ffmpeg, which carries the ffmpeg that reads the footage.
+rem imageio-ffmpeg (the ffmpeg that reads the footage) and, for People only,
+rem onnxruntime + numpy and the detector file (20 MB, fetched once).
 set "VENV=%~dp0.venv-win"
 
 if exist "%VENV%\Scripts\pythonw.exe" goto :run
@@ -19,6 +20,8 @@ if not defined PY (
 "%PY%" -m venv "%VENV%" || (pause & exit /b 1)
 "%VENV%\Scripts\python.exe" -m pip install --upgrade pip --only-binary :all: >nul 2>&1
 "%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "imageio-ffmpeg>=0.8,<1" || echo (imageio-ffmpeg did not install - Vigil will look for an ffmpeg already on this PC)
+"%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "numpy>=1.26,<3" "onnxruntime>=1.17,<2" || echo (onnxruntime did not install - People only will be off; everything else works)
+"%VENV%\Scripts\python.exe" "%~dp0vigil_people.py" --fetch || echo (could not fetch the people detector - the app offers again when People only is ticked)
 
 :run
 start "" "%VENV%\Scripts\pythonw.exe" "%~dp0vigil_app.py" %*
