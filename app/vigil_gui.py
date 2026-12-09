@@ -50,6 +50,7 @@ class App:
         self.infos = {}                 # path -> core.Info
         self.scans = {}                 # path -> core.Scan
         self.events = []                # what the events list shows, in order
+        self.by_iid = {}                # the list's row id -> its event
         self.busy = False
         self._scanning = False
         self.stop = threading.Event()
@@ -520,10 +521,8 @@ class App:
         """Events found so far in the recording still being read."""
         if path not in self.infos or not self._scanning or path in self.scans:
             return
-        old = self._live[2] if self._live and self._live[0] == path else []
         self._live = (path, res, events)
-        if [e.key for e in old] != [e.key for e in events]:     # leave the list alone unless something new turned up
-            self._show_events()
+        self._show_events()
 
     def _people_failed(self, why):
         self.var_people.set(False)
@@ -602,19 +601,22 @@ class App:
         self._show_events()
         self.status(f"{len(self.events)} event(s) with those settings.")
 
+    @staticmethod
+    def _iid(ev):
+        return f"{ev.path}\t{ev.start:.2f}"
+
     def _show_events(self):
-        """Rebuild the list from what has been scanned, keeping ticks, the
-        selection and the preview where the same events are still there."""
-        unticked = {e.key[:2] for e in self.events if not e.ticked}
-        sel = self._selected_event()
-        sel_key = sel.key[:2] if sel is not None else None
+        """Bring the list into line with what has been scanned. Rows are added,
+        changed and removed in place, never cleared and refilled, so the
+        scroll position, the selection and the ticks stay put while a scan
+        keeps adding to it."""
+        tree = self.tree_ev
+        unticked = {self._iid(e) for e in self.events if not e.ticked}
         only_people = bool(self.var_people.get())
-        top = self.tree_ev.yview()[0] if self.events else 0.0
-        self.tree_ev.delete(*self.tree_ev.get_children())
         self.events = []
+        self.by_iid = {}
         self._hidden = 0
         live = self._live
-        reselect = None
         for path in self.recs:
             res = self.scans.get(path)
             if res is not None and not res.error:
@@ -627,21 +629,35 @@ class App:
                 if only_people and not people.has_person(ev):
                     self._hidden += 1
                     continue
-                ev.ticked = ev.key[:2] not in unticked
-                iid = str(len(self.events))
+                iid = self._iid(ev)
+                ev.ticked = iid not in unticked
                 self.events.append(ev)
-                self.tree_ev.insert("", "end", iid=iid, values=self._event_row(ev))
-                if ev.key[:2] == sel_key:
-                    reselect = iid
+                self.by_iid[iid] = ev
+        for iid in tree.get_children():
+            if iid not in self.by_iid:
+                tree.delete(iid)
+        have = list(tree.get_children())
+        for k, ev in enumerate(self.events):
+            iid = self._iid(ev)
+            row = self._event_row(ev)
+            if k < len(have) and have[k] == iid:
+                if tuple(tree.item(iid, "values")) != tuple(str(v) for v in row):
+                    tree.item(iid, values=row)
+            elif tree.exists(iid):
+                tree.move(iid, "", k)
+                tree.item(iid, values=row)
+                have = list(tree.get_children())
+            else:
+                tree.insert("", k, iid=iid, values=row)
+                have.insert(k, iid)
         text = f"Movement found ({len(self.events)})" if self.events else "Movement found"
         if self._hidden:
             text += f", {self._hidden} with no person hidden"
         self.lbl_events.configure(text=text)
-        if top:
-            self.tree_ev.yview_moveto(top)
-        if reselect is not None:
-            self._preview_ev = self.events[int(reselect)]       # same event: leave the picture alone
-            self.tree_ev.selection_set(reselect)
+        sel = self._selected_event()
+        if sel is not None:
+            if self._preview_ev is not None and self._iid(self._preview_ev) == self._iid(sel):
+                self._preview_ev = sel                          # same event: leave the picture alone
         else:
             self._preview_ev = None
             self._preview_img = None
@@ -730,12 +746,12 @@ class App:
 
     def _selected_event(self):
         sel = self.tree_ev.selection()
-        if sel and sel[0].isdigit() and int(sel[0]) < len(self.events):
-            return self.events[int(sel[0])]
-        return None
+        return self.by_iid.get(sel[0]) if sel else None
 
     def _toggle(self, iid):
-        ev = self.events[int(iid)]
+        ev = self.by_iid.get(iid)
+        if ev is None:
+            return
         ev.ticked = not ev.ticked
         self.tree_ev.item(iid, values=self._event_row(ev))
         self._refresh_buttons()
@@ -757,15 +773,15 @@ class App:
             self.play_selected()
 
     def tick_all(self, on):
-        for k, ev in enumerate(self.events):
+        for iid, ev in self.by_iid.items():
             ev.ticked = on
-            self.tree_ev.item(str(k), values=self._event_row(ev))
+            self.tree_ev.item(iid, values=self._event_row(ev))
         self._refresh_buttons()
 
     def _event_selected(self, event=None):
         ev = self._selected_event()
         self._refresh_buttons()
-        if ev is None or ev is self._preview_ev:
+        if ev is None or (self._preview_ev is not None and self._iid(ev) == self._iid(self._preview_ev)):
             return
         self._preview_ev = ev
         self._preview_gen += 1

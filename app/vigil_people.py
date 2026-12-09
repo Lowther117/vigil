@@ -9,11 +9,12 @@ Nothing is uploaded. It needs the onnxruntime and numpy packages and the
 model file; the build scripts and launchers fetch all three, and the app
 offers to fetch the model if it is missing.
 
-How an event is judged: up to eight pictures are taken through the event,
-each cropped to the part of the picture where the movement was, so a small
-figure in a wide view fills more of what the detector sees and a parked car
-elsewhere in view does not count. The event has a person in it if any one
-picture scores a person at PERSON_SCORE or more.
+How an event is judged: up to twelve whole pictures are taken through the
+event. Each is looked at cropped to the part of the picture where the event
+moved, and again cropped close round each thing moving at that moment, so a
+small figure in a wide view is big enough for the detector to make out and a
+parked car elsewhere in view does not count. The event has a person in it if
+any one look scores a person at PERSON_SCORE or more.
 
     python vigil_people.py --fetch      download the model into ./models
     python vigil_people.py --check      say whether detection can run here
@@ -32,6 +33,12 @@ MODEL_SHA256 = "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7
 MODEL_BYTES = 20219662
 PERSON_SCORE = 0.50
 OTHER_SCORE = 0.45
+SURE = 0.70                                 # a person this certain ends the look at an event early
+STILLS = 12                                 # whole pictures taken through an event
+BLOBS = 3                                   # moving things looked at closely in each picture
+CLOSE = 1.6                                 # the close crop is this many times the moving thing's size...
+CLOSE_MIN = 0.12                            # ...and never smaller than this share of the picture's height
+MODE = "area+blob"
 # COCO class numbers
 GROUPS = {"person": (0,), "vehicle": (1, 2, 3, 5, 6, 7), "animal": tuple(range(14, 24))}
 
@@ -137,6 +144,14 @@ class Detector:
         self.session = onnxruntime.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
 
+    def score(self, picture):
+        """One SIZE x SIZE BGR picture (numpy, uint8) -> the best score for each group."""
+        np = self.np
+        x = picture.transpose(2, 0, 1)[None].astype(np.float32)
+        out = self.session.run(None, {self.input: x})[0][0]
+        scores = out[:, 4:5] * out[:, 5:]
+        return {g: float(scores[:, list(classes)].max()) for g, classes in GROUPS.items()}
+
     def look(self, raw):
         """Raw BGR pictures (SIZE x SIZE each, end to end) -> the best score for each group over all of them."""
         np = self.np
@@ -146,12 +161,87 @@ class Detector:
             return best
         frames = np.frombuffer(raw, np.uint8, count=n * SIZE * SIZE * 3).reshape(n, SIZE, SIZE, 3)
         for k in range(n):
-            x = frames[k].transpose(2, 0, 1)[None].astype(np.float32)
-            out = self.session.run(None, {self.input: x})[0][0]
-            scores = out[:, 4:5] * out[:, 5:]
-            for g, classes in GROUPS.items():
-                best[g] = max(best[g], float(scores[:, list(classes)].max()))
+            for g, v in self.score(frames[k]).items():
+                best[g] = max(best[g], v)
         return best
+
+    def look_event(self, ev, ffmpeg=None, mode=None):
+        """Judge one event from whole pictures taken through it. Each picture is
+        looked at once cropped to everywhere the event moved, and once more for
+        each thing moving at that moment, cropped close round it: a figure 30
+        pixels tall in a wide view is then big enough for the detector to make
+        out. Stops early once a person is certain."""
+        np = self.np
+        mode = mode or MODE
+        best = {g: 0.0 for g in GROUPS}
+        w, h, stills = core.event_stills(ev, STILLS, ffmpeg)
+        if not w:
+            return self.look(core.event_frames(ev, SIZE, 8, ffmpeg))
+        stills = iter(stills)
+        for when, raw in stills:
+            img = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+            views = []
+            if "area" in mode:
+                views.append(_area_view(np, img, ev.area))
+            if "blob" in mode:
+                for x0, y0, x1, y1 in core.moving_at(ev, when, BLOBS):
+                    side = max(CLOSE * max((x1 - x0) * w, (y1 - y0) * h), CLOSE_MIN * h, 64)
+                    views.append(_square(np, img, (x0 + x1) / 2.0 * w, (y0 + y1) / 2.0 * h, side))
+            for v in views:
+                for g, s in self.score(_fit(np, v)).items():
+                    best[g] = max(best[g], s)
+            if best["person"] >= SURE:
+                break
+        if hasattr(stills, "close"):
+            stills.close()
+        return best
+
+
+def _square(np, img, cx, cy, side):
+    h, w = img.shape[:2]
+    side = int(min(side, h, w))
+    x = int(min(max(cx - side / 2.0, 0), w - side))
+    y = int(min(max(cy - side / 2.0, 0), h - side))
+    return img[y:y + side, x:x + side]
+
+
+def _area_view(np, img, area):
+    """The part of the picture the event moved in, never tighter than 40% of it."""
+    if not area:
+        return img
+    h, w = img.shape[:2]
+    x0, y0, x1, y1 = area
+    cw, ch = min(max(x1 - x0 + 0.10, 0.40), 1.0), min(max(y1 - y0 + 0.10, 0.40), 1.0)
+    left = min(max((x0 + x1) / 2.0 - cw / 2.0, 0.0), 1.0 - cw)
+    top = min(max((y0 + y1) / 2.0 - ch / 2.0, 0.0), 1.0 - ch)
+    return img[int(top * h):int(top * h) + max(16, int(ch * h)), int(left * w):int(left * w) + max(16, int(cw * w))]
+
+
+def _fit(np, img):
+    """Fit a picture into the SIZE x SIZE square the model takes, grey below and
+    to the right. Shrinking averages whole blocks first; the rest is bilinear."""
+    h, w = img.shape[:2]
+    k = max(1, int(max(h, w) / float(SIZE)))
+    if k > 1:
+        hh, ww = h // k * k, w // k * k
+        img = img[:hh, :ww].reshape(hh // k, k, ww // k, k, 3).mean(axis=(1, 3))
+        h, w = img.shape[:2]
+    r = min(SIZE / float(h), SIZE / float(w))
+    nh, nw = max(1, min(SIZE, int(round(h * r)))), max(1, min(SIZE, int(round(w * r))))
+    out = np.full((SIZE, SIZE, 3), 114, np.uint8)
+    if (nh, nw) == (h, w):
+        out[:nh, :nw] = img
+        return out
+    ys = np.clip((np.arange(nh) + 0.5) / r - 0.5, 0, h - 1)
+    xs = np.clip((np.arange(nw) + 0.5) / r - 0.5, 0, w - 1)
+    y0, x0 = np.floor(ys).astype(int), np.floor(xs).astype(int)
+    y1, x1 = np.minimum(y0 + 1, h - 1), np.minimum(x0 + 1, w - 1)
+    fy, fx = (ys - y0)[:, None, None], (xs - x0)[None, :, None]
+    f = img.astype(np.float32)
+    top = f[y0][:, x0] * (1 - fx) + f[y0][:, x1] * fx
+    bot = f[y1][:, x0] * (1 - fx) + f[y1][:, x1] * fx
+    out[:nh, :nw] = (top * (1 - fy) + bot * fy + 0.5).astype(np.uint8)
+    return out
 
 
 def label(seen):
@@ -176,7 +266,7 @@ def classify(events, detector, ffmpeg=None, progress=None, cancel=None):
             raise core.Cancelled()
         if progress:
             progress(k, len(todo))
-        ev.seen = detector.look(core.event_frames(ev, SIZE, 8, ffmpeg))
+        ev.seen = detector.look_event(ev, ffmpeg)
         ev.scan.seen[ev.key[1:]] = ev.seen
     if progress and todo:
         progress(len(todo), len(todo))

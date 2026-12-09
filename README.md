@@ -90,15 +90,32 @@ releases into `app/models`, the built app carries it inside, and the app
 offers to fetch it if it is missing (the download is checked against a known
 SHA-256).
 
-For each event up to eight pictures are taken, each cropped to the part of
-the frame where the movement was, so a small figure in a wide view fills more
-of what the detector sees and a parked car elsewhere in shot does not count.
-An event is kept if any one picture scores a person at 0.5 or more.
+For each event up to twelve pictures are taken. Each is looked at twice over:
+once cropped to the part of the frame where the event moved, and once more
+for each thing moving at that moment (up to three), cropped close round it
+and enlarged. The close look is what finds a distant figure: someone 25
+pixels tall in a wide view is too small for the detector as part of the whole
+scene, but not once they fill a fifth of what it sees. A parked car elsewhere
+in shot does not count. An event is kept if any one picture scores a
+person at 0.5 or more, and the looking stops early once one scores 0.7.
 
-It was right on every sample clip tried (street and shop cameras with people,
-a road with only cars, a car park seen from above), but it is a small model:
-expect it to miss people who are tiny, mostly hidden, or lit only by infrared
-at a distance, and now and then to see one in a coat on a washing line. If a
+How that was settled (version 1.2): measured on eight five-minute clips from
+the MEVA public CCTV set, which come with people and vehicles marked by hand,
+at full size and shrunk to sub-stream size. The larger YOLOX models (S, 35 MB
+and M, 97 MB) were tried in the same test and were 2.5 and 5 times slower
+without finding more small figures than Tiny, so Tiny stayed. The close look
+did help. Over the 33 events in those clips, the old single look found a
+person in 19 at sub-stream size and 23 at full size; the close look found 21
+and 24, the gains being people 20 to 70 pixels tall (one went from 0.42 to
+0.82), and the one passing car the old look called a person (0.53) fell to
+0.21. On large, clear people it changes nothing. It makes the looking about
+half as long again on events with nobody in them, and shorter on long events
+with people, because it stops at the first certain one. Lowering the pass
+mark was tried and dropped, because cars with nobody in view score up to 0.48.
+
+It is still a small model: expect it to miss people who are mostly hidden
+(a head over a wall), under about 20 pixels tall, or lit only by infrared at
+a distance, and now and then to see one in a coat on a washing line. If a
 missed person would matter, leave People only off and use it to sort rather
 than to throw away.
 

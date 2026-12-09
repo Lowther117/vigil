@@ -42,7 +42,7 @@ import threading
 import time
 
 APP_NAME = "Vigil"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SETTINGS_FILE = "vigil.json"
 LOG_FILE = "vigil.log"
 
@@ -283,10 +283,24 @@ NO_FFMPEG = ("ffmpeg was not found, and it is what reads the footage. The built 
              "from source, pip install imageio-ffmpeg or install ffmpeg (Mac: brew install ffmpeg).")
 
 
-def _popen(args, **kw):
+def _spawn_kw(kw=None):
+    """How every child process is started. On Windows: no console window.
+    Elsewhere: close_fds=False, which lets Python start the child with
+    posix_spawn instead of fork. On a Mac, forking a program that has a Tk
+    window makes Tk's fork handler touch CoreFoundation in the child, and
+    macOS prints "The process has forked and you cannot use this
+    CoreFoundation functionality safely" for every ffmpeg started. Python's
+    own pipes and files are not inherited either way (they are close-on-exec)."""
+    kw = dict(kw or {})
     if os.name == "nt":
         kw.setdefault("creationflags", 0x08000000)      # CREATE_NO_WINDOW
-    return subprocess.Popen(args, **kw)
+    else:
+        kw.setdefault("close_fds", False)
+    return kw
+
+
+def _popen(args, **kw):
+    return subprocess.Popen(args, **_spawn_kw(kw))
 
 
 def _kill(proc):
@@ -423,8 +437,8 @@ def probe(path, ffmpeg=None):
     for force in tries:
         try:
             r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin"] + force + ["-i", path],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
-                               **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+                               timeout=60, **_spawn_kw(dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                            stderr=subprocess.PIPE)))
             text = r.stderr.decode("utf-8", "replace")
         except (OSError, subprocess.TimeoutExpired) as e:
             text = str(e)
@@ -1034,16 +1048,96 @@ def event_frames(ev, size, count=8, ffmpeg=None):
         return b""
 
 
+def event_stills(ev, count=6, ffmpeg=None, max_width=1920):
+    """Up to `count` whole pictures spread through an event, at the recording's
+    own size (brought down to max_width if wider). Returns (width, height,
+    pictures), where pictures gives (seconds into the recording, raw BGR bytes)
+    one at a time and stops ffmpeg as soon as no more are asked for;
+    (0, 0, []) if it cannot."""
+    ffmpeg = ffmpeg or find_ffmpeg()
+    res, info = ev.scan, ev.scan.info
+    w, h = info.width or 0, info.height or 0
+    if not (ffmpeg and w >= 16 and h >= 16):
+        return 0, 0, []
+    if w > max_width:
+        h = max(2, int(round(h * max_width / float(w) / 2.0)) * 2)
+        w = max_width
+    length = max(0.5, ev.length)
+    rate = min(2.0, count / length)
+    vf = f"fps={rate:.4f},scale={w}:{h}:flags=area,format=bgr24"
+    head = [ffmpeg, "-hide_banner", "-loglevel", "fatal"]
+    tail = ["-t", f"{length:.3f}", "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
+            "-frames:v", str(count), "-f", "rawvideo", "-"]
+    size = w * h * 3
+
+    def pictures():
+        proc = None
+        try:
+            if info.raw:
+                fps = float(res.raw_fps)
+                kf, offset = res.index.keyframe_before(int(ev.start * fps)) if res.index else (0, 0)
+                proc = _popen(head + _input_args(info, res.raw_fps) + ["-ss", f"{max(0.0, ev.start - kf / fps):.3f}"] + tail,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                _Feeder(proc, res.path, offset)
+            else:
+                lead = min(ev.start, PREROLL)
+                proc = _popen(head + ["-nostdin", "-ss", f"{ev.start - lead:.3f}", "-i", res.path, "-ss", f"{lead:.3f}"] + tail,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            for k in range(count):
+                buf = bytearray()
+                while len(buf) < size:
+                    b = proc.stdout.read(size - len(buf))
+                    if not b:
+                        break
+                    buf += b
+                if len(buf) < size:
+                    break
+                yield ev.start + k / rate, bytes(buf)
+        except OSError:
+            pass
+        finally:                    # also reached when the caller stops asking part way through
+            if proc is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+                _kill(proc)
+                proc.wait()
+
+    return w, h, pictures()
+
+
+def moving_at(ev, seconds, most=3):
+    """Boxes (fractions of the picture) round the things moving at one moment
+    of an event. A patch counts as moving when it differs from a second before;
+    that marks where a thing is and where it was, so where it is now is taken
+    from the patches that also differ a second later, when there are any."""
+    res = ev.scan
+    kept = getattr(res, "_busy", None)
+    if kept is None or kept[0] != res.samples:
+        kept = res._busy = (res.samples, busy_cells(res))
+    busy = kept[1]
+    i = int(round(seconds * SAMPLE_FPS))
+    now = set()
+    for j in (i - 1, i, i + 1):
+        now.update(c for c in (res.frames.get(j) or ()) if c not in busy)
+    later = set()
+    for j in (i + LAG - 1, i + LAG, i + LAG + 1):
+        later.update(res.frames.get(j) or ())
+    both = now & later
+    return blobs(both if both else now, most)
+
+
 def open_path(path):
     """Show a file or folder with whatever the computer uses for it."""
     try:
         if os.name == "nt":
             os.startfile(path)                                      # noqa: only exists on Windows
         elif sys.platform == "darwin":
-            subprocess.Popen(["open", path], stdin=subprocess.DEVNULL)
+            _popen(["/usr/bin/open", path], stdin=subprocess.DEVNULL)
         else:
-            subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _popen([shutil.which("xdg-open") or "xdg-open", path], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
     except Exception:
         return False
@@ -1064,7 +1158,7 @@ def _make_sample(ffmpeg, out, fmt_args, seconds=40, fps=10):
     r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]",
                         "-c:v", "libx264", "-preset", "ultrafast", "-g", str(fps * 2), "-bf", "0"]
                        + fmt_args + [out],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                       **_spawn_kw(dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)))
     return r.returncode == 0 and os.path.isfile(out)
 
 
@@ -1167,6 +1261,16 @@ def selftest(with_gui=True):
             seen = people.Detector().look(bytes([114]) * (people.SIZE * people.SIZE * 3))
             check("people detector loads, and sees nobody in a blank picture",
                   seen.get("person", 1) < 0.2, str({k: round(v, 3) for k, v in seen.items()}))
+            import numpy
+            pic = numpy.zeros((270, 480, 3), numpy.uint8)
+            pic[:, 240:] = 200
+            small = people._fit(numpy, pic)
+            big = people._fit(numpy, numpy.repeat(numpy.repeat(pic, 4, 0), 4, 1))
+            cut = people._square(numpy, pic, 470, 10, 96)
+            check("people detector: pictures are fitted to the model's square",
+                  small.shape == big.shape == (people.SIZE, people.SIZE, 3) and int(small[100, 100, 0]) == 0
+                  and int(small[100, 300, 0]) == 200 and int(big[100, 300, 0]) == 200 and int(small[400, 100, 0]) == 114
+                  and cut.shape == (96, 96, 3))
     except Exception as e:
         check("people detector", False, repr(e))
 
