@@ -1,0 +1,148 @@
+# Vigil
+
+> **Where things are.** The files you double-click are here at the top. The program itself is in the `app` folder, and anything built lands in `app/dist`. Commands and file names mentioned below are run from, or found in, the `app` folder.
+
+Goes through hours of CCTV footage, finds the bits where something moves, and
+saves each one as an MP4. Point it at a folder off the recorder and it reads
+every file once, lists each stretch of movement with the time it starts, shows
+you the frame with a box round what moved, and exports the ones you keep.
+Everything happens on your computer; nothing is uploaded.
+
+It reads the `.264` / `.265` files that cheap recorders write (EseeCloud-type
+ones included, and bare H.264 with no timestamps at all) as well as ordinary
+video in whatever container and codec ffmpeg can decode, with no converting
+first. Whatever goes in, the clips come out as H.264 MP4 that plays anywhere.
+Python 3.9+ with Tk; ffmpeg is installed by the scripts and baked into the
+built app.
+
+## Which file do I use?
+
+| Want to... | Windows | macOS |
+|---|---|---|
+| Run from source | `run.bat` | `run.command` |
+| Build a standalone app | `build-exe.bat` -> `app\dist\Vigil.exe` | `build-app.command` -> `app/dist/Vigil.app` |
+| Check everything works | `Vigil.exe selftest` | `Vigil selftest` |
+
+Both build scripts install what they need themselves (a real Python with Tk,
+PyInstaller, ffmpeg through `imageio-ffmpeg`), log to `build-win-log.txt` /
+`build-mac-log.txt`, and finish by running the app's self-test. Settings
+(`vigil.json`) and the log live beside the exe / next to the .app.
+
+## Using it
+
+1. **Add files** or **Add folder** (every recording under it is listed).
+2. **Scan.** Each recording is read once. About an hour of 720p footage a
+   minute on an ordinary laptop; higher resolutions take longer.
+3. Click an event to see the moment with the most movement. The box is where
+   it was. Double-click, or **Play this clip**, to watch it.
+4. Untick what you do not want (click the Keep column, or Space) and press
+   **Export ticked clips**. Clips land in `Downloads/Vigil/<recording name>/`,
+   named with the time they start, e.g. `ch1 00h14m57s.mp4`.
+
+### The settings
+
+| Setting | What it does |
+|---|---|
+| Sensitivity | What counts as movement. Low wants something big; High picks up small or distant things and will also pick up more rain, insects and headlights. Needs another scan. |
+| Raw .264 frame rate | Bare H.264 has no clock in it, so this is how many pictures make a second. If clips play too fast, or an hour of footage shows as 36 minutes, lower it (15 and 12 are common on recorders). Needs another scan. Files that carry their own timing ignore it. |
+| Ignore the on-screen clock... | Parts of the picture that are changing for a third of the recording or more (the burnt-in clock, a flag, a tree in wind) are left out. Untick it if the thing you are after never stops moving. |
+| Keep N s before / after | Extra footage either side of the movement in each clip. |
+| One event if less than N s apart | Movement that stops and starts again within this long is one clip, not two. |
+| Also one joined video per recording | As well as the clips, one file with all of them end to end. |
+| Do not re-encode | Copies the recorder's video instead of re-compressing it: faster and no quality loss, but a clip can only start on a keyframe, so it may begin a second or two early, and some players dislike what cheap recorders write. Only H.264 and H.265 footage is copied; anything else is re-encoded regardless, and so is any clip whose copy comes out wrong. Leave it off unless exporting is too slow. |
+
+File > Default save folder changes where clips go (a `Vigil` folder is made
+inside whichever folder you pick); Reset to Downloads puts it back. Ctrl+D
+cycles the theme.
+
+## How it finds movement
+
+ffmpeg decodes the recording and hands back four tiny greyscale pictures a
+second, 64 x 36, each pixel the average of that patch of the real picture.
+Each is compared with the one from a second earlier. A patch that changed by
+more than the sensitivity allows is active. Then:
+
+- a change in overall brightness (exposure drifting, a cloud) is taken out
+  before comparing;
+- if nearly half the picture changes at once and settles within a couple of
+  seconds, that is the lights or the night mode switching, and it is ignored.
+  If it carries on, the camera has been moved or covered, and it is kept;
+- a single sudden change that does not carry on (a clock digit turning over)
+  is ignored;
+- patches that are active for a third of the recording or more are ignored.
+
+What is left is grouped into events. Changing the grouping settings re-groups
+at once from what the scan already found; only Sensitivity and the frame rate
+need the footage read again.
+
+## What it opens
+
+Add files takes any file; Add folder picks up the usual video extensions.
+There is no list of supported formats beyond "what ffmpeg decodes". These
+were each made from the same test footage, scanned, and a clip exported and
+checked to start on the right frame:
+
+| Container | Codec |
+|---|---|
+| bare `.264` | H.264, and H.265 misnamed as `.264` |
+| recorder `.264` (HXVS wrapper) | H.264 with G.711 sound |
+| MP4 | H.264, AV1 |
+| MKV | H.264 10-bit, H.265 |
+| MOV | H.265 |
+| AVI | MPEG-4 (Xvid/DivX kind), Motion JPEG |
+| MPEG-TS / M2TS | H.264, interlaced H.264 |
+| MPG | MPEG-2 |
+| WMV | WMV2 |
+| WebM | VP9 |
+| FLV | Sorenson H.263 |
+
+Dahua-type `.dav` files are read by the same ffmpeg but were not tested: no
+sample to hand.
+
+## The recorder files
+
+- **Recorder files with their own timing** (they start with `HXVS` or `HXVT`;
+  EseeCloud-type recorders save these as `.264` / `.265`). ffmpeg 8 and later
+  reads these directly, with the recorder's timestamps and its sound, so
+  times and playback speed are right without any setting.
+- **Bare H.264 / H.265.** No timestamps and nothing to jump by. Vigil feeds
+  the file to ffmpeg itself, counts the frames and notes where every keyframe
+  sits, so a clip three hours in is cut from the nearest keyframe in a second
+  or so instead of decoding the three hours before it. Times are frame count
+  divided by the frame rate setting.
+- A `.264` file that is really H.265 inside is recognised.
+- Damaged stretches (a recording cut off by a power loss) are skipped over
+  rather than stopping the scan.
+
+## Command line
+
+```
+python vigil.py scan FILE_OR_FOLDER... [--sensitivity low|medium|high] [--fps 15] [--export] [--copy] [--join]
+python vigil.py selftest
+```
+
+`scan` prints each event; `--export` writes the clips to the save folder.
+
+## What it does not do
+
+- It does not know a person from a cat from a car. It finds movement.
+- It does not read the recorder's hard disk format. Copy or back up the
+  recordings to files first (USB backup on the recorder, or its PC software).
+- It was built and tested against footage made to behave like a recorder's
+  (bare H.264, bare H.265, and files wrapped the way EseeCloud-type recorders
+  wrap them). If a real recording will not scan, the Result column says what
+  ffmpeg made of it.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `vigil.py` | The engine: reading, detection, grouping, export, self-test, command line |
+| `vigil_gui.py` | The window |
+| `vigil_app.py` | Entry point for the built app (crash log, self-test mode) |
+| `theme.py` | The shared theme module, identical in every one of these apps |
+| `ensure_python.ps1` | Finds or installs a real Python on Windows |
+
+## Licence
+
+MIT No Attribution. Do what you like with it.

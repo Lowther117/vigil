@@ -1,0 +1,13 @@
+.venv*/
+build/
+dist/
+*.spec
+build-win-log.txt
+build-mac-log.txt
+vigil-selftest.txt
+vigil-crash.log
+vigil.json
+vigil.log
+__pycache__/
+*.pyc
+.DS_Store
