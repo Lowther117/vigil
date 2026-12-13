@@ -84,7 +84,15 @@ need the footage read again.
 ## People only
 
 The detector is YOLOX-Tiny (Megvii, Apache-2.0 licence), a 20 MB file run
-through onnxruntime on the processor. It is not in this repository: the
+through onnxruntime. When it loads, the app times it on the graphics processor
+(Core ML on a Mac; DirectML on Windows, which covers NVIDIA, AMD and Intel
+cards) against the processor and keeps the graphics processor only if it gives
+the same answers and is clearly quicker; anything that fails falls back to the
+processor, so no graphics card is needed. On an M1 MacBook Air the detector
+took 9 ms a picture on the graphics processor against 27 ms on the processor,
+and People only on the 17 events of the test footage took 7.1 s against
+11.5 s, with the same result for every event. The choice is written to
+`vigil.log`; set `VIGIL_DEVICE=cpu` to keep it on the processor. It is not in this repository: the
 launchers and build scripts fetch it once from the YOLOX project's GitHub
 releases into `app/models`, the built app carries it inside, and the app
 offers to fetch it if it is missing (the download is checked against a known

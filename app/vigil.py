@@ -42,7 +42,7 @@ import threading
 import time
 
 APP_NAME = "Vigil"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SETTINGS_FILE = "vigil.json"
 LOG_FILE = "vigil.log"
 
@@ -1258,9 +1258,18 @@ def selftest(with_gui=True):
         if why:
             check(f"people detector (skipped - {why})", True)
         else:
-            seen = people.Detector().look(bytes([114]) * (people.SIZE * people.SIZE * 3))
+            det = people.Detector()
+            seen = det.look(bytes([114]) * (people.SIZE * people.SIZE * 3))
             check("people detector loads, and sees nobody in a blank picture",
                   seen.get("person", 1) < 0.2, str({k: round(v, 3) for k, v in seen.items()}))
+            check(f"people detector runs on the {det.device}", True, det.device_why)
+            if det.device != "processor":
+                cpu = people.Detector(device="cpu")
+                import numpy
+                pic = numpy.random.default_rng(3).integers(0, 255, (people.SIZE, people.SIZE, 3)).astype(numpy.uint8)
+                a, b = det.score(pic), cpu.score(pic)
+                check(f"people detector: the {det.device} and the processor agree",
+                      max(abs(a[g] - b[g]) for g in a) < 0.02, str({g: round(a[g] - b[g], 5) for g in a}))
             import numpy
             pic = numpy.zeros((270, 480, 3), numpy.uint8)
             pic[:, 240:] = 200

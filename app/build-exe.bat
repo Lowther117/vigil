@@ -42,7 +42,15 @@ rem People only: onnxruntime + numpy run the detector, a 20 MB file fetched once
 rem into app\models and baked into the exe. All optional - without them the
 rem People only box says why it is off and everything else works.
 set "PEOPLE="
-"%VPY%" -m pip install --only-binary :all: "numpy>=1.26,<3" "onnxruntime>=1.17,<2" >> "%LOG%" 2>&1 || goto :nopeople
+rem The DirectML build of onnxruntime runs the detector on any DirectX 12
+rem graphics card (NVIDIA, AMD or Intel) and on the processor where there is
+rem none; the app times both and keeps the quicker. Where it will not install,
+rem the plain processor build is used instead.
+"%VPY%" -m pip install --only-binary :all: "numpy>=1.26,<3" >> "%LOG%" 2>&1 || goto :nopeople
+"%VPY%" -m pip show onnxruntime-directml >nul 2>&1 || "%VPY%" -m pip uninstall -y onnxruntime >> "%LOG%" 2>&1
+"%VPY%" -m pip install --only-binary :all: "onnxruntime-directml>=1.17,<2" >> "%LOG%" 2>&1 && goto :ortok
+"%VPY%" -m pip install --only-binary :all: "onnxruntime>=1.17,<2" >> "%LOG%" 2>&1 || goto :nopeople
+:ortok
 set "PEOPLE=--collect-all onnxruntime"
 "%VPY%" vigil_people.py --fetch >> "%LOG%" 2>&1
 if exist "models\yolox_tiny.onnx" (

@@ -4,7 +4,9 @@ Optional. Vigil finds movement without it; with it, "People only" can hide
 the events that have no person in them.
 
 The detector is YOLOX-Tiny (Megvii, Apache-2.0), a 20 MB ONNX file trained on
-the COCO pictures, run on the computer's own processor through onnxruntime.
+the COCO pictures, run on this computer through onnxruntime: on the graphics
+processor where one is there and proves quicker (Core ML on a Mac, DirectML
+on Windows, CUDA where that build is installed), otherwise on the processor.
 Nothing is uploaded. It needs the onnxruntime and numpy packages and the
 model file; the build scripts and launchers fetch all three, and the app
 offers to fetch the model if it is missing.
@@ -23,6 +25,7 @@ any one look scores a person at PERSON_SCORE or more.
 import hashlib
 import os
 import sys
+import time
 
 import vigil as core
 
@@ -131,18 +134,85 @@ def unavailable():
     return packages_missing() or ("" if model_path() else "the detector file has not been downloaded")
 
 
+# Graphics back ends worth trying, best first, when this onnxruntime has them.
+# Core ML is told to use the graphics processor: on an M1 it ran the detector
+# three times as fast as the processor and gave the same scores, and it is
+# ready sooner than with the Neural Engine also allowed.
+ACCEL = (("CoreMLExecutionProvider", {"MLComputeUnits": "CPUAndGPU", "ModelFormat": "MLProgram"}, "graphics processor (Core ML)"),
+         ("CUDAExecutionProvider", {}, "graphics processor (CUDA)"),
+         ("DmlExecutionProvider", {}, "graphics processor (DirectML)"))
+GAIN = 0.85                                 # a back end must take under this share of the processor's time
+
+
+def _session(ort, path, accel=None):
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    if accel is None:
+        return ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
+    name, opts, _label = accel
+    if name == "DmlExecutionProvider":      # DirectML cannot run with these on
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    return ort.InferenceSession(path, sess_options=so, providers=[(name, opts), "CPUExecutionProvider"])
+
+
+def _timed(session, x, runs=4):
+    name = session.get_inputs()[0].name
+    out = session.run(None, {name: x})[0]   # the first run sets things up and is not counted
+    t = time.perf_counter()
+    for _ in range(runs):
+        session.run(None, {name: x})
+    return out, (time.perf_counter() - t) / runs
+
+
+def choose_session(ort, np, path, want=None):
+    """(session, label, why): the processor, or a graphics back end that is
+    in this build, loads, gives the processor's answers and is clearly quicker.
+    Every failure falls back to the processor, which always works.
+    want: "cpu" to skip the trial (also VIGIL_DEVICE=cpu)."""
+    cpu = _session(ort, path)
+    want = (want or os.environ.get("VIGIL_DEVICE") or "").lower()
+    have = set(ort.get_available_providers())
+    tries = [a for a in ACCEL if a[0] in have]
+    if want == "cpu" or not tries:
+        return cpu, "processor", "asked for" if want == "cpu" else "no graphics back end in this build"
+    x = np.random.default_rng(7).integers(0, 255, (1, 3, SIZE, SIZE)).astype(np.float32)
+    ref, cpu_s = _timed(cpu, x)
+    why = []
+    for accel in tries:
+        label = accel[2]
+        try:
+            s = _session(ort, path, accel)
+            if s.get_providers()[0] != accel[0]:
+                why.append(f"{label} would not load")
+                continue
+            got, s_s = _timed(s, x)
+            if got.shape != ref.shape or float(abs(got[:, :, 4:] - ref[:, :, 4:]).max()) > 0.02:
+                why.append(f"{label} gave different answers")
+                continue
+            if s_s >= GAIN * cpu_s:
+                why.append(f"{label} not quicker ({s_s * 1000:.0f} ms against {cpu_s * 1000:.0f} ms a picture)")
+                continue
+            return s, label, f"{s_s * 1000:.0f} ms against {cpu_s * 1000:.0f} ms a picture on the processor"
+        except Exception as e:              # a back end that is listed but cannot run here
+            why.append(f"{label} failed ({e.__class__.__name__})")
+    return cpu, "processor", "; ".join(why)
+
+
 class Detector:
-    def __init__(self, path=None):
+    def __init__(self, path=None, device=None):
         import numpy
         import onnxruntime
         self.np = numpy
         path = path or model_path()
         if not path:
             raise core.VigilError("the detector file has not been downloaded")
-        so = onnxruntime.SessionOptions()
-        so.log_severity_level = 3
-        self.session = onnxruntime.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
+        self.session, self.device, self.device_why = choose_session(onnxruntime, numpy, path, device)
         self.input = self.session.get_inputs()[0].name
+        try:
+            core.log_line(f"people detector runs on the {self.device} ({self.device_why})")
+        except Exception:                   # the log is a nicety
+            pass
 
     def score(self, picture):
         """One SIZE x SIZE BGR picture (numpy, uint8) -> the best score for each group."""

@@ -20,7 +20,10 @@ if not defined PY (
 "%PY%" -m venv "%VENV%" || (pause & exit /b 1)
 "%VENV%\Scripts\python.exe" -m pip install --upgrade pip --only-binary :all: >nul 2>&1
 "%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "imageio-ffmpeg>=0.8,<1" || echo (imageio-ffmpeg did not install - Vigil will look for an ffmpeg already on this PC)
-"%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "numpy>=1.26,<3" "onnxruntime>=1.17,<2" || echo (onnxruntime did not install - People only will be off; everything else works)
+rem onnxruntime's DirectML build uses a graphics card where there is one; the plain build where it will not install
+"%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "numpy>=1.26,<3" || echo (numpy did not install - People only will be off; everything else works)
+"%VENV%\Scripts\python.exe" -m pip show onnxruntime-directml >nul 2>&1 || "%VENV%\Scripts\python.exe" -m pip uninstall -y onnxruntime >nul 2>&1
+"%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "onnxruntime-directml>=1.17,<2" || "%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "onnxruntime>=1.17,<2" || echo (onnxruntime did not install - People only will be off; everything else works)
 "%VENV%\Scripts\python.exe" "%~dp0vigil_people.py" --fetch || echo (could not fetch the people detector - the app offers again when People only is ticked)
 
 :run
