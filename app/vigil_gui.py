@@ -12,6 +12,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+import scrolling
 import theme
 import vigil as core
 import vigil_people as people
@@ -65,6 +66,7 @@ class App:
         self._det = None                # the people detector, loaded the first time it is wanted
         self._hidden = 0                # events hidden by People only
         self.palette = theme.apply(root, theme.from_settings(self.s))
+        scrolling.install(root)     # two fingers / wheel scroll whatever is under the pointer
         root.report_callback_exception = self._tk_error
         root.title(core.APP_NAME)
         try:

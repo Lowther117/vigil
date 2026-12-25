@@ -109,7 +109,7 @@ fi
 echo "[4/6] Building app/dist/$APP.app..."
 rm -rf "dist/$APP.app" "dist/$APP"
 "$VPY" -m PyInstaller --noconfirm --clean --windowed --name "$APP" \
-    --hidden-import vigil --hidden-import vigil_gui --hidden-import vigil_people --hidden-import theme \
+    --hidden-import vigil --hidden-import vigil_gui --hidden-import vigil_people --hidden-import theme --hidden-import scrolling \
     --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import tkinter.font \
     --collect-all imageio_ffmpeg $PEOPLE \
     --osx-bundle-identifier uk.lowther.vigil \

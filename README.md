@@ -208,6 +208,7 @@ python vigil.py selftest
 | `vigil_people.py` | The optional person / vehicle / animal detector |
 | `vigil_app.py` | Entry point for the built app (crash log, self-test mode) |
 | `theme.py` | The shared theme module, identical in every one of these apps |
+| `scrolling.py` | Two-finger trackpad and mouse-wheel scrolling for whatever is under the pointer (shared with my other apps) |
 | `ensure_python.ps1` | Finds or installs a real Python on Windows |
 
 ## Licence
